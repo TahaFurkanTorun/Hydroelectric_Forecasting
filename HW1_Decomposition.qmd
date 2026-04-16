@@ -1,0 +1,830 @@
+---
+title: "Hydroelectric Power Forecasting — Decomposition & Regression with Weather Data"
+author: "Taha Furkan Torun"
+date: today
+jupyter: python3
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: show
+    theme: cosmo
+---
+
+```{python}
+#| echo: false
+#| warning: false
+#| message: false
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.linear_model import LinearRegression
+import scipy.stats as stats
+from statsmodels.graphics.tsaplots import plot_acf
+
+np.random.seed(42)
+```
+
+# Data Acquisition and Exploration
+
+## Download Hourly Data
+
+Hourly electricity generation data was obtained from the EPIAS Transparency Platform using a custom Python data extraction script. The data covers the full period from **2019-01-01 to 2026-02-28** at an hourly frequency.
+
+Since hydroelectric generation is reported in multiple categories, the final hydroelectric series was constructed as the sum of:
+- `dammedHydro` (reservoir-based hydro)
+- `river` (run-of-river hydro)
+
+The raw data was downloaded via API requests, processed in Python, and saved as CSV files for reproducibility. The dataset was then split into:
+- **Training set:** 2019-01-01 to 2024-12-31  
+- **Test set:** 2025-01-01 to 2026-02-28  
+
+All processed datasets are stored under the `data/` directory and loaded below for analysis.
+
+```{python}
+train_dt = pd.read_csv("data/epias_hourly_train.csv", parse_dates=["timestamp"])
+test_dt  = pd.read_csv("data/epias_hourly_test.csv", parse_dates=["timestamp"])
+
+print("Training observations:", len(train_dt))
+print("Test observations:", len(test_dt))
+```
+
+**Missing values:** No missing hourly timestamps were detected in either the training or the test period. Therefore, no interpolation was required.
+
+```{python}
+full_train_range = pd.date_range(
+    start="2019-01-01 00:00:00+03:00",
+    end="2024-12-31 23:00:00+03:00",
+    freq="h"
+)
+
+full_test_range = pd.date_range(
+    start="2025-01-01 00:00:00+03:00",
+    end="2026-02-28 23:00:00+03:00",
+    freq="h"
+)
+
+train_missing = full_train_range.difference(train_dt["timestamp"])
+test_missing = full_test_range.difference(test_dt["timestamp"])
+
+print("Missing hours in training set:", len(train_missing))
+print("Missing hours in test set:", len(test_missing))
+```
+
+## Time Series Visualisation
+### Full series plot with annotated events
+
+```{python}
+# 168-hour rolling mean for readability
+train_dt["rolling_168h"] = train_dt["value"].rolling(window=168).mean()
+
+event_dates = [
+    pd.Timestamp("2020-02-09 00:00:00+03:00"),
+    pd.Timestamp("2023-03-31 00:00:00+03:00"),
+    pd.Timestamp("2023-12-31 00:00:00+03:00"),
+]
+
+event_labels = {
+    pd.Timestamp("2020-02-09 00:00:00+03:00"): "2020-02-09\nSudden weekly increase",
+    pd.Timestamp("2023-03-31 00:00:00+03:00"): "2023-03-31\nSpring regime shift",
+    pd.Timestamp("2023-12-31 00:00:00+03:00"): "2023-12-31\nOut-of-pattern jump",
+}
+
+plt.figure(figsize=(16,6))
+
+# Raw hourly series
+plt.plot(
+    train_dt["timestamp"],
+    train_dt["value"],
+    alpha=0.20,
+    label="Hourly series"
+)
+
+# Smoothed overlay
+plt.plot(
+    train_dt["timestamp"],
+    train_dt["rolling_168h"],
+    linewidth=2,
+    label="168-hour rolling mean"
+)
+
+# Annotate selected events
+for d in event_dates:
+    idx = (train_dt["timestamp"] - d).abs().idxmin()
+    x = train_dt.loc[idx, "timestamp"]
+    y = train_dt.loc[idx, "value"]
+
+    plt.scatter(x, y, s=50, zorder=5)
+    plt.annotate(
+        event_labels[d],
+        xy=(x, y),
+        xytext=(10, 12),
+        textcoords="offset points",
+        fontsize=9,
+        arrowprops=dict(arrowstyle="->", lw=1)
+    )
+
+plt.title("Hourly Hydroelectric Generation (2019–2024) with Annotated Events")
+plt.xlabel("Time")
+plt.ylabel("Generation")
+plt.legend()
+plt.tight_layout()
+plt.show()
+```
+
+**Annotated events:**
+
+1. **2020-02-09:** A sharp increase in generation is observed around this date, likely due to unusually high water inflow following heavy precipitation, leading to a sudden rise in hydroelectric output.
+
+2. **2023-03-31:** This date corresponds to a clear seasonal regime shift, marking the transition into the spring period when hydroelectric generation increases due to snowmelt and improved water availability.
+
+3. **2023-12-31:** An unexpected increase in generation is observed during a typically low-production period, which may be associated with atypical weather conditions such as above-average temperatures or irregular precipitation patterns.
+
+### Zoom windows
+
+
+```{python}
+# --- May 2021 (High generation period - 2 weeks) ---
+zoom_may = train_dt[
+    (train_dt["timestamp"] >= "2021-05-01") &
+    (train_dt["timestamp"] < "2021-05-15")
+]
+
+plt.figure(figsize=(15,5))
+plt.plot(zoom_may["timestamp"], zoom_may["value"])
+plt.title("Zoom: May 2021 (High Hydroelectric Generation Period)")
+plt.xlabel("Time")
+plt.ylabel("Generation")
+plt.show()
+
+
+# --- November 2022 (Low generation period - 2 weeks) ---
+zoom_nov = train_dt[
+    (train_dt["timestamp"] >= "2022-11-01") &
+    (train_dt["timestamp"] < "2022-11-15")
+]
+
+plt.figure(figsize=(15,5))
+plt.plot(zoom_nov["timestamp"], zoom_nov["value"])
+plt.title("Zoom: November 2022 (Low Hydroelectric Generation Period)")
+plt.xlabel("Time")
+plt.ylabel("Generation")
+plt.show()
+```
+
+**Visual patterns (3-4 sentences):**
+
+The series does not exhibit a strong long-term trend and generally fluctuates around a relatively stable level over the years.
+
+A clear daily pattern is visible in both periods, where generation increases from the early morning hours and reaches its peak during the evening, followed by a gradual decline overnight.
+
+The main difference between the two windows is in the overall level: May shows consistently higher generation levels, while November remains significantly lower.
+
+In addition, fluctuations appear slightly sharper in November, whereas May exhibits smoother variations, likely reflecting more stable water availability during the high-production season.
+
+## Seasonal Patterns and ACF
+
+```{python}
+# Hour-of-day boxplot
+plt.figure(figsize=(12,6))
+train_dt["hour"] = train_dt["timestamp"].dt.hour
+
+train_dt.boxplot(column="value", by="hour", grid=False)
+plt.title("Hydroelectric Generation by Hour of Day")
+plt.suptitle("")
+plt.xlabel("Hour of Day")
+plt.ylabel("Generation")
+plt.show()
+```
+
+```{python}
+# Day-of-week boxplot
+day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+train_dt["day_name"] = train_dt["timestamp"].dt.day_name()
+train_dt["day_name"] = pd.Categorical(
+    train_dt["day_name"],
+    categories=day_order,
+    ordered=True
+)
+
+plt.figure(figsize=(12,6))
+train_dt.boxplot(column="value", by="day_name", grid=False)
+plt.title("Hydroelectric Generation by Day of Week")
+plt.suptitle("")
+plt.xlabel("Day of Week")
+plt.ylabel("Generation")
+plt.show()
+```
+
+```{python}
+# Monthly boxplot
+month_order = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+]
+
+train_dt["month_name"] = train_dt["timestamp"].dt.month_name()
+train_dt["month_name"] = pd.Categorical(
+    train_dt["month_name"],
+    categories=month_order,
+    ordered=True
+)
+
+plt.figure(figsize=(14,6))
+train_dt.boxplot(column="value", by="month_name", grid=False)
+plt.title("Hydroelectric Generation by Month")
+plt.suptitle("")
+plt.xlabel("Month")
+plt.ylabel("Generation")
+plt.xticks(rotation=45)
+plt.show()
+```
+
+```{python}
+# ACF up to lag 168 with 95% confidence bands
+from statsmodels.graphics.tsaplots import plot_acf
+
+plt.figure(figsize=(12,5))
+plot_acf(train_dt["value"], lags=168)
+plt.title("Autocorrelation Function (ACF) up to 168 lags")
+plt.xlabel("Lag (hours)")
+plt.ylabel("Autocorrelation")
+plt.show()
+```
+
+**Boxplot interpretation:**
+
+The hour-of-day box plot clearly shows a daily pattern. Generation is lowest in the early morning hours (around 04:00–06:00) and highest in the evening (around 18:00–21:00). The spread is also larger during high-generation hours, which means the values are more variable when production is high.
+
+The day-of-week box plot does not show a strong weekly pattern. The values are quite similar across all days, although Sunday seems slightly lower. Overall, there is no clear difference between weekdays and weekends, and the spread is similar for all days.
+
+The monthly box plot shows a strong seasonal pattern. Generation increases from winter to spring, peaks around April and May, and then decreases towards autumn, with the lowest levels in October and November. The spread is higher in spring months, indicating more variability during high-generation periods.
+
+**ACF interpretation:**
+
+The ACF shows strong positive correlation across all lags, meaning the series is highly dependent over time. The biggest peaks appear at lag 24 and its multiples (48, 72, etc.), which indicates a strong daily pattern. There is also a peak around lag 168 (one week), but this is mainly due to the repeating daily structure. Overall, the ACF shows clear periodic behavior rather than a simple decay.
+
+# Variance Stabilisation and Classical Decomposition
+
+## Additive or Multiplicative?
+
+```{python}
+# Scatter plot: within-day SD vs. within-day mean
+df = train_dt.copy()
+df = df.set_index("timestamp")
+
+daily_mean = df["value"].resample("D").mean()
+daily_std  = df["value"].resample("D").std()
+
+# Scatter plot
+plt.figure(figsize=(8,6))
+plt.scatter(daily_mean, daily_std, alpha=0.4)
+
+# Adding trend line
+coef = np.polyfit(daily_mean, daily_std, 1)
+x = np.linspace(daily_mean.min(), daily_mean.max(), 100)
+y = coef[0]*x + coef[1]
+plt.plot(x, y)
+
+plt.xlabel("Daily Mean")
+plt.ylabel("Daily Standard Deviation")
+plt.title("Within-day Standard Deviation vs Mean")
+
+plt.show()
+```
+
+**Conclusion (2-3 sentences):**
+
+The scatter plot shows a slight positive relationship between the daily mean and daily standard deviation. This means that variability increases a bit as the level increases, but the effect is not very strong. So instead of directly using a multiplicative model, applying a small transformation and then using an additive model is more reasonable.
+
+## Box-Cox Transformation
+
+```{python}
+# --- Estimate lambda (Guerrero) ---
+def guerrero_objective(y, m, lam):
+    y = np.asarray(y, dtype=float)
+    ratios = []
+
+    for j in range(m):
+        sub = y[j::m]
+        sub = sub[~np.isnan(sub)]
+
+        if len(sub) < 2:
+            continue
+
+        mu = np.mean(sub)
+        sd = np.std(sub, ddof=1)
+
+        ratio = sd / (mu ** (1 - lam))
+        ratios.append(ratio)
+
+    ratios = np.array(ratios)
+    return np.std(ratios, ddof=1) / np.mean(ratios)
+
+
+y = train_dt["value"].values
+m = 24
+
+lambda_grid = np.linspace(-1, 2, 301)
+objective_values = [guerrero_objective(y, m, lam) for lam in lambda_grid]
+
+lambda_hat = lambda_grid[np.argmin(objective_values)]
+
+print("Estimated lambda:", round(lambda_hat, 2))
+```
+
+```{python}
+# --- Box-Cox transform ---
+def boxcox_transform(y, lam):
+    y = np.asarray(y, dtype=float)
+    if lam == 0:
+        return np.log(y)
+    return (np.power(y, lam) - 1) / lam
+
+train_dt["value_boxcox"] = boxcox_transform(train_dt["value"], lambda_hat)
+
+# --- 4-week window ---
+window = train_dt[
+    (train_dt["timestamp"] >= "2021-04-15") &
+    (train_dt["timestamp"] < "2021-05-13")
+]
+
+fig, axes = plt.subplots(1, 2, figsize=(16,5))
+
+# original
+axes[0].plot(window["timestamp"], window["value"])
+axes[0].set_title("Original Series")
+
+# transformed
+axes[1].plot(window["timestamp"], window["value_boxcox"])
+axes[1].set_title(f"Transformed Series (λ={round(lambda_hat,2)})")
+
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# --- Scatter after transformation ---
+df_bc = train_dt.copy().set_index("timestamp")
+
+daily_mean_bc = df_bc["value_boxcox"].resample("D").mean()
+daily_std_bc  = df_bc["value_boxcox"].resample("D").std()
+
+coef = np.polyfit(daily_mean_bc, daily_std_bc, 1)
+x = np.linspace(daily_mean_bc.min(), daily_mean_bc.max(), 100)
+y = coef[0]*x + coef[1]
+
+plt.figure(figsize=(8,6))
+plt.scatter(daily_mean_bc, daily_std_bc, alpha=0.4)
+plt.plot(x, y)
+
+plt.xlabel("Daily Mean (transformed)")
+plt.ylabel("Daily Std (transformed)")
+plt.title("Std vs Mean After Transformation")
+
+plt.show()
+```
+
+**Assessment:**
+
+The transformation slightly reduces the relationship between the level and the variability, making the scatter plot more stable. However, the effect is not very strong since the estimated λ is close to 1. This means the original series was already relatively stable, and only a small adjustment was needed.
+
+## Classical Decomposition
+
+```{python}
+# Classical decomposition with chosen period m
+# Justify your choice of m
+from statsmodels.tsa.seasonal import seasonal_decompose
+
+# We use m = 24 because the data is hourly and the strongest seasonal pattern is daily.
+# This choice is supported by the hour-of-day box plot and the ACF, which showed strong peaks at lag 24 and its multiples.
+m = 24
+
+decomp_df = train_dt.copy().set_index("timestamp")
+decomp_df = decomp_df.asfreq("h")
+
+decomp = seasonal_decompose(
+    decomp_df["value_boxcox"],
+    model="additive",
+    period=m
+)
+
+print("Chosen seasonal period m =", m)
+```
+
+```{python}
+# Four-panel decomposition plot
+fig = decomp.plot()
+fig.set_size_inches(12, 10)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# Top-5 extreme remainder values table
+resid = decomp.resid.dropna()
+
+extreme_df = resid.to_frame(name="R_t").reset_index()
+extreme_df["abs_R_t"] = extreme_df["R_t"].abs()
+
+extreme_df = extreme_df.sort_values("abs_R_t", ascending=False).head(5)
+extreme_df = extreme_df[["timestamp", "R_t"]]
+extreme_df.columns = ["Timestamp", "R_t"]
+
+extreme_df
+```
+
+**Extreme values:**  
+The decomposition captures the daily pattern well, but the remainder still shows several large deviations. These extremes do not follow regular calendar effects and are likely caused by short-term factors such as weather changes or operational decisions. Many of them occur in 2024, suggesting higher variability not captured by a simple daily additive model.
+
+## Remainder Analysis
+
+```{python}
+from statsmodels.graphics.tsaplots import plot_acf
+
+remainder = decomp.resid.dropna()
+
+plt.figure(figsize=(12,5))
+plot_acf(remainder, lags=168)
+
+plt.title("ACF of the Remainder up to 168 Lags")
+plt.xlabel("Lag (hours)")
+plt.ylabel("Autocorrelation")
+plt.show()
+```
+
+**Interpretation (2-3 sentences):** 
+The remainder does not look like white noise, as there are clear and repeating spikes in the ACF. Significant peaks appear at multiples of 24 hours, which indicates that a daily pattern is still present in the remainder. This suggests that the classical decomposition did not fully capture the daily seasonality of the series.
+
+# Weather Data and Regression Modelling
+
+## Weather Data Acquisition
+
+**Selected locations (up to 10):**
+
+| Location       | Latitude | Longitude | Relevance |
+|----------------|----------|-----------|-----------|
+| Artvin         | 41.18    | 41.82     | Northeastern basin conditions, high rainfall, and strong hydro relevance |
+| Erzurum        | 39.90    | 41.27     | High-altitude eastern region, snow accumulation and snowmelt effects |
+| Elazig         | 38.68    | 39.22     | Eastern basin region associated with major dam and river systems |
+| Kahramanmaras  | 37.58    | 36.93     | Southern basin transition region with relevant inflow conditions |
+| Tokat          | 40.32    | 36.55     | Balanced transition climate that may reflect broader inland conditions |
+| Sanliurfa      | 37.17    | 38.79     | Hot and dry southeastern region, useful as a contrast to wetter locations |
+| Istanbul       | 41.01    | 28.98     | Major western reference location representing Marmara climate conditions |
+| Van            | 38.49    | 43.38     | Eastern continental climate with cold winters and snowfall effects |
+
+**Justification (2-3 sentences):**
+
+Since the assigned series is hydroelectric generation, the locations were chosen to represent weather conditions that may affect river inflow, snow accumulation, and snowmelt across different parts of Turkey. The set includes wetter and high-altitude eastern regions such as Artvin, Erzurum, and Van, basin-related areas such as Elazig and Kahramanmaras, and contrasting locations such as Sanliurfa, Tokat, and Istanbul to capture broader regional variation. Temperature, precipitation, and snowfall were selected because they are the most directly related weather variables for hydroelectric production.
+
+```{python}
+# Load energy data
+train_dt = pd.read_csv("data/epias_hourly_train.csv", parse_dates=["timestamp"])
+
+# If timestamp is timezone-aware, remove timezone for matching
+if train_dt["timestamp"].dt.tz is not None:
+    train_dt["timestamp"] = train_dt["timestamp"].dt.tz_localize(None)
+
+# Load weather data
+weather_train = pd.read_csv("data/weather_train.csv", parse_dates=["timestamp"])
+
+# Pivot weather data to wide format
+weather_train_wide = weather_train.pivot(
+    index="timestamp",
+    columns="location",
+    values=["temperature_2m", "precipitation", "snowfall"]
+)
+
+weather_train_wide.columns = [
+    f"{loc}_{var}" for var, loc in weather_train_wide.columns
+]
+
+weather_train_wide = weather_train_wide.reset_index()
+
+# Merge
+merged_train = pd.merge(train_dt, weather_train_wide, on="timestamp", how="left")
+```
+
+## Exploratory Data Analysis
+
+```{python}
+# Correlation heatmap: energy series vs. all weather variables
+weather_cols = [col for col in merged_train.columns if (
+    "temperature_2m" in col or
+    "precipitation" in col or
+    "snowfall" in col
+)]
+
+plt.figure(figsize=(10,8))
+
+sns.heatmap(
+    merged_train[["value"] + weather_cols].corr(),
+    cmap="coolwarm",
+    center=0
+)
+
+plt.title("Correlation Heatmap: Energy vs Weather Variables")
+plt.show()
+```
+
+```{python}
+# Scatter plots of top 3-4 correlated weather variables
+# with linear fit and loess overlay
+corr_with_value = merged_train[["value"] + weather_cols].corr()["value"].sort_values(ascending=False)
+top_features = corr_with_value.index[1:4]
+
+for col in top_features:
+    plt.figure(figsize=(6,4))
+
+    sns.scatterplot(x=merged_train[col], y=merged_train["value"], alpha=0.3)
+    sns.regplot(x=merged_train[col], y=merged_train["value"], scatter=False, color="red")
+    sns.regplot(x=merged_train[col], y=merged_train["value"], scatter=False, lowess=True, color="green")
+
+    plt.title(f"value vs {col}")
+    plt.xlabel(col)
+    plt.ylabel("value")
+    plt.show()
+```
+
+```{python}
+# Interaction / time-varying effect figure
+merged_train["month"] = merged_train["timestamp"].dt.month
+
+plt.figure(figsize=(8,6))
+sns.scatterplot(
+    x=merged_train["Tokat_temperature_2m"],
+    y=merged_train["value"],
+    hue=merged_train["month"],
+    alpha=0.3,
+    palette="viridis"
+)
+
+plt.title("Temperature vs Value (colored by month)")
+plt.xlabel("Tokat_temperature_2m")
+plt.ylabel("value")
+plt.show()
+```
+
+**EDA summary (max 150 words):** 
+Temperature variables show the strongest relationship with hydroelectric generation, especially for Tokat, Kahramanmaras, and Elazig, but the correlations are still relatively weak overall. Precipitation and snowfall have much smaller direct effects, likely because their impact is delayed rather than immediate.
+The scatter plots indicate that the relationship is not clearly linear. While there is a slight upward trend, the data is quite dispersed and the smooth curve suggests some nonlinear behavior.
+The interaction plot shows that the relationship also changes across months. The same temperature level can correspond to different generation levels depending on the season. Overall, weather variables matter, but their effect is indirect and depends on both seasonality and timing.
+
+## Regression Model
+
+```{python}
+# Create time-based features (needed for regression models)
+
+merged_train["hour"] = merged_train["timestamp"].dt.hour
+merged_train["month"] = merged_train["timestamp"].dt.month
+```
+
+```{python}
+# Model 1: Hour + Month (baseline time-based model)
+
+X1 = merged_train[["hour", "month"]]
+y = merged_train["value"]
+
+model1 = LinearRegression()
+model1.fit(X1, y)
+
+y_pred1 = model1.predict(X1)
+
+wmape1 = (abs(y - y_pred1).sum() / abs(y).sum()) * 100
+params1 = X1.shape[1] + 1
+
+wmape1
+```
+
+```{python}
+# Model 2: Add weather variables
+
+corr_with_value = merged_train[["value"] + weather_cols].corr()["value"].sort_values(ascending=False)
+top_features = list(corr_with_value.index[1:4])
+
+X2 = merged_train[["hour", "month"] + top_features]
+
+model2 = LinearRegression()
+model2.fit(X2, y)
+
+y_pred2 = model2.predict(X2)
+
+wmape2 = (abs(y - y_pred2).sum() / abs(y).sum()) * 100
+params2 = X2.shape[1] + 1
+
+wmape2
+```
+
+```{python}
+# Model 3: Add lag features
+
+merged_train["lag_1"] = merged_train["value"].shift(1)
+merged_train["lag_24"] = merged_train["value"].shift(24)
+merged_train["lag_168"] = merged_train["value"].shift(168)
+
+model3_data = merged_train.dropna(subset=["lag_1", "lag_24", "lag_168"]).copy()
+
+X3 = model3_data[["hour", "month"] + top_features + ["lag_1", "lag_24", "lag_168"]]
+y3 = model3_data["value"]
+
+model3 = LinearRegression()
+model3.fit(X3, y3)
+
+y_pred3 = model3.predict(X3)
+
+wmape3 = (abs(y3 - y_pred3).sum() / abs(y3).sum()) * 100
+params3 = X3.shape[1] + 1
+
+wmape3
+```
+
+**Model comparison table:**
+
+| Model | Description | # Parameters | In-sample WMAPE |
+|-------|-------------|-------------|-----------------|
+| M1    | Hour + month | 3 | 35.13% |
+| M2    | Hour + month + weather | 6 | 30.92% |
+| M3    | Hour + month + weather + lag | 9 | 7.05% |
+
+**Best model selection:** 
+Model 3 is selected as the best model, as it achieves a substantially lower WMAPE compared to the other models. While time-based features and weather variables provide some explanatory power, the largest improvement comes from including lagged values of the series. This indicates strong autocorrelation in hydroelectric generation, meaning that past production levels are highly informative for predicting current values. Weather variables improve the model only slightly beyond time-based features, suggesting their effect is indirect and likely involves delays.
+
+## Residual Analysis
+
+```{python}
+# Residuals vs. fitted values
+residuals = y3 - y_pred3
+fitted = y_pred3
+
+plt.figure(figsize=(6,4))
+plt.scatter(fitted, residuals, alpha=0.3)
+plt.axhline(0, color="red")
+
+plt.xlabel("Fitted values")
+plt.ylabel("Residuals")
+plt.title("Residuals vs Fitted")
+plt.show()
+```
+
+```{python}
+# Q-Q plot of residuals
+
+plt.figure(figsize=(6,4))
+stats.probplot(residuals, dist="norm", plot=plt)
+
+plt.title("Q-Q Plot of Residuals")
+plt.show()
+```
+
+```{python}
+# ACF of residuals up to lag 168
+
+plot_acf(residuals, lags=168)
+plt.title("ACF of Residuals")
+plt.show()
+```
+
+**Comparison with Part 2.4 (2-3 sentences):** 
+The residual ACF is much cleaner than the decomposition remainder ACF, so the regression model captures more of the structure in the series. Still, there are clear spikes at lag 1 and around multiples of 24 hours, which means some daily pattern is still left. So the regression model improves the fit a lot, but it does not fully remove all autocorrelation.
+
+# Held-Out Evaluation
+
+## Test-Set Forecasts
+
+```{python}
+# Load merged test data
+
+merged_test = pd.read_csv("data/merged_test.csv", parse_dates=["timestamp"])
+
+# If timezone exist 
+if merged_test["timestamp"].dt.tz is not None:
+    merged_test["timestamp"] = merged_test["timestamp"].dt.tz_localize(None)
+```
+```{python}
+# Load merged train data
+
+merged_train = pd.read_csv("data/merged_train.csv", parse_dates=["timestamp"])
+
+if merged_train["timestamp"].dt.tz is not None:
+    merged_train["timestamp"] = merged_train["timestamp"].dt.tz_localize(None)
+```
+
+```{python}
+# Seasonal naive: y_hat_t = y_{t-168}
+
+merged_test["naive_pred"] = merged_test["value"].shift(168)
+
+naive_data = merged_test.dropna(subset=["naive_pred"])
+
+wmape_naive = (
+    abs(naive_data["value"] - naive_data["naive_pred"]).sum()
+    / abs(naive_data["value"]).sum()
+) * 100
+
+wmape_naive
+```
+
+```{python}
+# Best regression model predictions on test set
+
+# Time features
+merged_test["hour"] = merged_test["timestamp"].dt.hour
+merged_test["month"] = merged_test["timestamp"].dt.month
+
+# Use last 168 hours of training as history
+history = merged_train.tail(168).copy()
+test_with_history = pd.concat([history, merged_test], ignore_index=True)
+
+# Lag features
+test_with_history["lag_1"] = test_with_history["value"].shift(1)
+test_with_history["lag_24"] = test_with_history["value"].shift(24)
+test_with_history["lag_168"] = test_with_history["value"].shift(168)
+
+# Keep only test period
+test_model_data = test_with_history[
+    test_with_history["timestamp"] >= pd.Timestamp("2025-01-01")
+].copy()
+
+# Features
+X_test = test_model_data[["hour", "month"] + list(top_features) + ["lag_1", "lag_24", "lag_168"]]
+y_test = test_model_data["value"]
+
+# Predictions
+y_pred_test = model3.predict(X_test)
+
+test_model_data["reg_pred"] = y_pred_test
+
+# WMAPE
+wmape_reg = (
+    abs(y_test - y_pred_test).sum()
+    / abs(y_test).sum()
+) * 100
+
+wmape_reg
+```
+
+**Test-set WMAPE:**
+
+| Model             | Test WMAPE |
+|-------------------|-----------|
+| Seasonal naive    | 19.25% |
+| Best regression   | 9.82% |
+
+**Discussion:**
+
+The regression model clearly outperforms the seasonal naive baseline on the test set, achieving a substantially lower WMAPE. This is consistent with the in-sample results, where the model with lagged features performed best. The improvement comes from the model’s ability to incorporate both past values and additional explanatory variables.
+However, the seasonal naive model remains competitive due to the strong weekly pattern in the data. Since the series exhibits stable weekly seasonality, simply repeating the value from the previous week provides a strong baseline that is difficult to outperform in some periods.
+
+## Forecast Plot
+
+```{python}
+# 2-week window: actual vs. both model predictions
+
+plot_window = test_model_data[
+    (test_model_data["timestamp"] >= "2025-01-15") &
+    (test_model_data["timestamp"] < "2025-01-29")
+].copy()
+
+plt.figure(figsize=(14,6))
+plt.plot(plot_window["timestamp"], plot_window["value"], label="Actual")
+plt.plot(plot_window["timestamp"], plot_window["naive_pred"], label="Seasonal naive")
+plt.plot(plot_window["timestamp"], plot_window["reg_pred"], label="Regression")
+
+plt.title("Test Period Forecasts (2-Week Window)")
+plt.xlabel("Time")
+plt.ylabel("Hydroelectric generation")
+plt.legend()
+plt.tight_layout()
+plt.show()
+```
+
+**Outperformance stretch:** 2025-01-25  
+The regression model performs better on this date because it can adapt to short-term fluctuations using lagged values, rather than relying only on the weekly pattern.
+
+**Underperformance stretch:** 2025-01-24  
+The seasonal naive model performs better here, likely because the series closely follows a stable weekly pattern, making last week’s value a very accurate predictor.
+
+# Decision Log {.unnumbered}
+
+1. **Two key decisions:**
+
+One key decision I made was the choice of model specification. I first built a simple model using only time-based features such as hour and month, which resulted in a high WMAPE of around 35%. Adding weather variables reduced it slightly to about 31%, but the improvement was limited. The main improvement came after including lagged values (lag_1, lag_24, lag_168), which reduced the WMAPE to around 7%. This showed that past values of the series are much more informative than other features.
+
+Another important decision was the selection of weather variables and locations. I included several cities and used temperature, precipitation, and snowfall. However, the correlation analysis showed that the relationships were quite weak, mostly around 0.15–0.20. Because of this, I decided not to make the model more complex with additional weather features.
+
+2. **One surprising finding:**
+
+A surprising finding was how well the seasonal naive model performed on the test set. It achieved a WMAPE of about 19.25%, which is quite strong. This shows that the series has a very stable weekly pattern, and repeating last week’s values can already give good predictions.
+
+3. **One limitation:**
+
+One limitation of this analysis is that weather effects were only used directly and not over time. In reality, hydroelectric generation is likely affected by accumulated or delayed effects such as snow melting. Including lagged or averaged weather variables could improve the model.
+
+4. **One open question:**
+
+One open question is why the regression model still leaves some daily pattern in the residuals, even after including lag features. This suggests that the model may not fully capture the underlying seasonal structure, and it would be interesting to see whether adding smoother seasonal components could improve the results.
